@@ -1,22 +1,24 @@
 {
+  "project_id": "emissionx-cloud",
+  "output_dir": "results",
   "properties": [
     {
       "name": "Klein Breesen",
       "type": "peatland",
       "bounding_box": [12.5060, 54.2925, 12.5068, 54.2931],
-      "rainfall": [324, 232, 301, 265, 318, 241, 295, 335, 271, 258]
+      "control_site": "Müritz National Park"
     },
     {
       "name": "Wusseken",
       "type": "woodland",
       "bounding_box": [13.5000, 53.8000, 13.5100, 53.8100],
-      "rainfall": [300, 250, 280, 270, 310, 240, 290, 330, 260, 255]
+      "control_site": null
     },
     {
-      "name": "Control Site (Müritz)",
-      "type": "unrestored_peatland",
+      "name": "Müritz National Park",
+      "type": "control_site",
       "bounding_box": [12.8000, 53.4000, 12.8100, 53.4100],
-      "rainfall": [320, 230, 300, 260, 315, 240, 290, 330, 270, 260]
+      "control_site": null
     }
   ]
 }
