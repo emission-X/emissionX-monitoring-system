@@ -9,9 +9,15 @@
       "control_site": "Müritz National Park"
     },
     {
-      "name": "Wusseken",
+      "name": "Kückenshagen",
       "type": "woodland",
-      "bounding_box": [13.5000, 53.8000, 13.5100, 53.8100],
+      "geojson_file": "data/kueckenshagen.geojson",
+      "control_site": null
+    },
+    {
+      "name": "Wusseken W112",
+      "type": "woodland",
+      "geojson_file": "data/w112.geojson",
       "control_site": null
     },
     {
