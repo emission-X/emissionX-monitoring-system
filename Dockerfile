@@ -1,5 +1,5 @@
 # Use an official Python runtime perfect for the Synology NAS (x86-64)
-FROM python:3.10-slim
+FROM python:3.12-slim
 
 # Set environment variables to prevent Python from writing .pyc files and to ensure output is sent straight to terminal
 ENV PYTHONDONTWRITEBYTECODE=1
