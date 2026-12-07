@@ -7,8 +7,8 @@ import json
 import requests
 from datetime import datetime, timedelta
 
-# 1. Load the config file
-with open('config.json', 'r') as f:
+# 1. Load the config file (FIXED: Added utf-8 encoding)
+with open('config.json', 'r', encoding='utf-8') as f:
     config = json.load(f)
 
 # 2. Initialize Earth Engine
@@ -39,9 +39,8 @@ class PDF(FPDF):
         self.cell(0, 10, f'Report Generated: {now.strftime("%B %Y")}', align='C')
         self.ln(15)
 
-# Function to calculate indices safely (using a 3-month window to avoid empty images)
+# Function to calculate indices safely
 def get_monthly_data(area, year, month):
-    # Look 1 month before and 1 month after to ensure we get a clear image
     start_date = f'{year}-{max(1, month-1):02d}-01'
     end_date = f'{year}-{min(12, month+1):02d}-28'
         
@@ -75,10 +74,22 @@ for prop in config['properties']:
         continue
         
     prop_name = prop['name']
-    bbox = prop['bounding_box']
-    lat = (bbox[1] + bbox[3]) / 2
-    lon = (bbox[0] + bbox[2]) / 2
-    area = ee.Geometry.Rectangle(bbox)
+    
+    # --- Load Geometry (Exact GeoJSON or Bounding Box) ---
+    if 'geojson_file' in prop:
+        # FIXED: Added utf-8 encoding for the GeoJSON files too
+        with open(prop['geojson_file'], 'r', encoding='utf-8') as gf:
+            gj = json.load(gf)
+            coords = gj['features'][0]['geometry']['coordinates']
+            area = ee.Geometry.Polygon(coords)
+    else:
+        bbox = prop['bounding_box']
+        area = ee.Geometry.Rectangle(bbox)
+
+    # Calculate center for weather API
+    centroid = area.centroid().coordinates().getInfo()
+    lon = centroid[0]
+    lat = centroid[1]
     
     print(f"\nProcessing {prop_name} for Month {current_month}, {current_year}...")
     
@@ -89,7 +100,6 @@ for prop in config['properties']:
     rainfall_data = []
     years = list(range(current_year - 10, current_year + 1))
     try:
-        # API only goes up to 2025 for historical, so we handle 2026 as a fallback
         weather_url = f"https://archive-api.open-meteo.com/v1/archive?latitude={lat}&longitude={lon}&start_date={current_year-10}-01-01&end_date={prev_year}-12-31&daily=precipitation_sum&timezone=Europe%2FBerlin"
         weather_response = requests.get(weather_url).json()
         dates = pd.to_datetime(weather_response['daily']['time'])
@@ -98,7 +108,6 @@ for prop in config['properties']:
         
         for year in years:
             if year == current_year:
-                # If we are in 2026, use the 2025 value as a fallback for the chart
                 rainfall_data.append(rainfall_data[-1] if rainfall_data else 0.0)
             else:
                 year_rain = weather_df[(weather_df['Date'].dt.year == year) & 
@@ -113,11 +122,40 @@ for prop in config['properties']:
     if control_name:
         for c_prop in config['properties']:
             if c_prop['name'] == control_name:
-                c_area = ee.Geometry.Rectangle(c_prop['bounding_box'])
+                if 'geojson_file' in c_prop:
+                    with open(c_prop['geojson_file'], 'r', encoding='utf-8') as gf:
+                        c_gj = json.load(gf)
+                        c_coords = c_gj['features'][0]['geometry']['coordinates']
+                        c_area = ee.Geometry.Polygon(c_coords)
+                else:
+                    c_area = ee.Geometry.Rectangle(c_prop['bounding_box'])
+                    
                 control_current = get_monthly_data(c_area, current_year, current_month)
                 control_prev = get_monthly_data(c_area, prev_year, current_month)
                 control_data = {'current_ndmi': control_current['NDMI'], 'prev_ndmi': control_prev['NDMI']}
                 break
+
+    # --- SAVE TO CSV ---
+    csv_data = [
+        {
+            'Year': current_year, 'Month': current_month,
+            'NDVI': current_data['NDVI'], 'NDMI': current_data['NDMI'],
+            'Radar_VV': current_data['Radar_VV'],
+            'Rainfall_mm': rainfall_data[-1] if rainfall_data else 0,
+            'Control_NDMI': control_data['current_ndmi'] if control_data else None
+        },
+        {
+            'Year': prev_year, 'Month': current_month,
+            'NDVI': prev_data['NDVI'], 'NDMI': prev_data['NDMI'],
+            'Radar_VV': 0, 
+            'Rainfall_mm': rainfall_data[-2] if len(rainfall_data) > 1 else 0,
+            'Control_NDMI': control_data['prev_ndmi'] if control_data else None
+        }
+    ]
+    df_csv = pd.DataFrame(csv_data)
+    csv_filename = os.path.join(output_dir, f'{prop_name.replace(" ", "_")}_Data.csv')
+    df_csv.to_csv(csv_filename, index=False)
+    print(f"✅ Saved raw data to {csv_filename}")
 
     # Chart
     chart_filename = f'temp_chart_{prop_name.replace(" ", "_")}.png'
