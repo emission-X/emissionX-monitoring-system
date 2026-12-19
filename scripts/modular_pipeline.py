@@ -1,200 +1,666 @@
-import ee
-import pandas as pd
-import matplotlib.pyplot as plt
-from fpdf import FPDF
-import os
-import json
-import requests
-import numpy as np
-from datetime import datetime, timedelta
+# eMission-X Monitoring Pipeline
+# Processes all sites in the master GeoJSON.
+# Outputs: results/<site_id>_monitoring_full.csv, results/<site_id>_report_YYYY-MM.pdf
 
-# 1. Load the config
+import ee
+import requests
+import json
+import os
+import calendar
+import pandas as pd
+import numpy as np
+from datetime import datetime, timezone, date
+from fpdf import FPDF
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+# ---------- CONFIG ----------
+# Sites to force re-run even if checkpoint files exist. Leave empty normally.
+FORCE_RERUN = []
+# Checkpoint: site skipped only if BOTH CSV and PDF exist.
+# ---------- END CONFIG ----------
+
 with open('config.json', 'r', encoding='utf-8') as f:
     config = json.load(f)
 
-# 2. Initialize Earth Engine
-project_id = config.get("project_id", "emissionx-cloud")
-ee.Initialize(project=project_id)
+PROJECT_ID = config.get("project_id", "emissionx-cloud")
+OUTPUT_DIR = config.get("output_dir", "results")
+MASTER_GEOJSON = config.get("master_geojson", "data/emissionx_master.geojson")
+YEARS = list(range(2017, 2027))
+MONTHS = list(range(1, 13))
+S2_THRESHOLD_HIGH = 80.0
+S2_THRESHOLD_USABLE = 60.0
+OUTLIER_THRESHOLD = 0.25
+CLOUDY_PIXEL_FILTER = 50
+CLOUD_MASK_BAND = "SCL"
+S1_ORBIT_PASS = "DESCENDING"
+S1_VV_MIN = -25.0
+S1_VH_MIN = -30.0
+BRIGHTSKY_UA = "eMissionX-Monitoring (contact: aamna@emission-x.eco)"
 
-# 3. Dates
-now = datetime.now()
-first_day_of_this_month = now.replace(day=1)
-last_month_date = first_day_of_this_month - timedelta(days=1)
-current_month = last_month_date.month
-current_year = last_month_date.year
-prev_year = current_year - 1
-prev_prev_year = current_year - 2
+now_utc = datetime.now(timezone.utc)
+if now_utc.month == 1:
+    REPORTING_YEAR = now_utc.year - 1
+    REPORTING_MONTH = 12
+else:
+    REPORTING_YEAR = now_utc.year
+    REPORTING_MONTH = now_utc.month - 1
 
-# 4. Setup Output Directory
-output_dir = config.get("output_dir", "results")
-if not os.path.exists(output_dir):
-    os.makedirs(output_dir)
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+ee.Initialize(project=PROJECT_ID)
 
-# 5. Load the Master GeoJSON
-with open(config['master_geojson'], 'r', encoding='utf-8') as f:
-    master_data = json.load(f)
+with open(MASTER_GEOJSON, 'r', encoding='utf-8') as f:
+    master = json.load(f)
 
-# 6. Group geometries by site_id
-sites = {}
-for feature in master_data['features']:
-    site_id = feature['properties']['site_id']
-    site_name = feature['properties']['site_name']
-    if site_id not in sites:
-        sites[site_id] = {'name': site_name, 'coordinates': []}
-    geom = feature['geometry']
-    if geom['type'] == 'Polygon':
-        sites[site_id]['coordinates'].append(geom['coordinates'])
-    elif geom['type'] == 'MultiPolygon':
-        for poly in geom['coordinates']:
-            sites[site_id]['coordinates'].append(poly)
+all_sites = {}
+for feat in master['features']:
+    props = feat['properties']
+    sid = props.get('site_id')
+    if not sid:
+        continue
+    if sid not in all_sites:
+        all_sites[sid] = {
+            'site_id': sid,
+            'site_name': props.get('site_name', sid),
+            'geometry_area_m2': props.get('geometry_area_m2'),
+            'official_area_m2': props.get('official_area_m2'),
+            'coords': []
+        }
+    all_sites[sid]['coords'].append(feat['geometry']['coordinates'])
 
-# 7. Bright Sky Rainfall Function (10-year fetch)
-def fetch_brightsky_rainfall_10yr(lat, lon):
-    """Fetches 10 years of rainfall (2017-2026) and sums by year for the specific month."""
-    results = {}
-    # We will query year by year to avoid huge requests
-    for year in range(2017, 2027):
-        start_date = f"{year}-{current_month:02d}-01"
-        if current_month == 12:
-            end_date = f"{year}-12-31"
-        else:
-            end_date = f"{year}-{current_month+1:02d}-01"
-            
-        base_url = "https://api.brightsky.dev/weather"
+print(f"Master GeoJSON: {len(all_sites)} unique sites")
+sites = all_sites
+print(f"Reporting period: {REPORTING_MONTH:02d}/{REPORTING_YEAR}")
+
+BASE_URL = "https://www.emission-x.eco/api/weather/v1"
+
+def get_json(url):
+    r = requests.get(url, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+latest = get_json(f"{BASE_URL}/latest.json")
+API_RELEASE = latest["release"]
+print(f"API release: {API_RELEASE}")
+
+rain_cache = {}
+
+def _to_date(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s[:10])
+    except Exception:
+        return None
+
+def get_site_rain(site_id):
+    if site_id in rain_cache:
+        return rain_cache[site_id]
+    data = get_json(f"{BASE_URL}/{API_RELEASE}/sites/{site_id}/daily.json")
+    df = pd.DataFrame(data["records"])
+    df["day"] = df["day"].apply(_to_date)
+    df = df[df["day"].notna()].copy()
+    df["Year"] = df["day"].apply(lambda d: d.year).astype(int)
+    df["Month"] = df["day"].apply(lambda d: d.month).astype(int)
+    rain_cache[site_id] = df
+    return df
+
+brightsky_cache = {}
+
+def _parse_ts_to_utc(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+def get_brightsky_daily(lat, lon):
+    key = (round(lat, 4), round(lon, 4))
+    if key in brightsky_cache:
+        return brightsky_cache[key]
+
+    base_url = "https://api.brightsky.dev/weather"
+    headers = {"User-Agent": BRIGHTSKY_UA}
+    all_records = []
+    now_utc_here = datetime.now(timezone.utc)
+
+    for year in YEARS:
         params = {
             "lat": lat, "lon": lon,
-            "date": start_date, "last_date": end_date,
-            "tz": "Europe/Berlin", "units": "dwd"
+            "date": f"{year}-01-01", "last_date": f"{year}-12-31",
+            "tz": "UTC", "units": "dwd"
         }
-        headers = {"User-Agent": "eMissionX-Monitoring (contact: aamna@emission-x.eco)"}
         try:
-            response = requests.get(base_url, params=params, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-            if 'weather' in data:
-                df = pd.DataFrame(data['weather'])
-                df['precipitation'] = pd.to_numeric(df['precipitation'], errors='coerce')
-                results[year] = round(df['precipitation'].sum(), 1)
-            else:
-                results[year] = np.nan
-        except:
-            results[year] = np.nan
-    return results
+            r = requests.get(base_url, params=params, headers=headers, timeout=30)
+            r.raise_for_status()
+            data = r.json()
+            recs = data.get("weather", [])
+            print(f"    Bright Sky {year}: {len(recs)} records")
+            all_records.extend(recs)
+        except Exception as e:
+            print(f"  Bright Sky error for {lat},{lon} {year}: {e}")
 
-# 8. PDF Class
-class PDF(FPDF):
-    def header(self):
-        self.set_font('Helvetica', 'B', 16)
-        self.cell(0, 10, 'eMission-X Environmental Monitoring', align='C')
-        self.ln(10)
+    if not all_records:
+        brightsky_cache[key] = pd.DataFrame(
+            columns=["day","precipitation_mm","valid_hours","total_hours","Year","Month"]
+        )
+        return brightsky_cache[key]
 
-# 9. Function to get satellite data
-def get_monthly_data(area, year, month):
-    start_date = f'{year}-{month:02d}-01'
-    end_date = f'{year}-{month+1:02d}-01' if month < 12 else f'{year}-12-31'
+    df = pd.DataFrame(all_records)
+    df["precipitation"] = pd.to_numeric(df["precipitation"], errors="coerce")
+    df["ts_utc"] = df["timestamp"].apply(_parse_ts_to_utc)
+    df = df[df["ts_utc"].notna()].copy()
+    df = df[df["ts_utc"] <= now_utc_here].copy()
+    df["day"] = df["ts_utc"].apply(lambda d: d.date())
+
+    daily = df.groupby("day").agg(
+        precipitation_sum=("precipitation", "sum"),
+        valid_hours=("precipitation", lambda x: x.notna().sum()),
+        total_hours=("precipitation", lambda x: len(x))
+    ).reset_index()
+
+    daily["precipitation_mm"] = daily["precipitation_sum"].where(daily["valid_hours"] > 0, np.nan)
+    daily = daily.drop(columns=["precipitation_sum"])
+    daily["Year"] = daily["day"].apply(lambda d: d.year).astype(int)
+    daily["Month"] = daily["day"].apply(lambda d: d.month).astype(int)
+    brightsky_cache[key] = daily
+    return daily
+
+def brightsky_month_stats(df_bs, year, month):
+    if df_bs is None or df_bs.empty:
+        return np.nan, np.nan, 0, 0, "", False
+    sub = df_bs[(df_bs["Year"] == year) & (df_bs["Month"] == month)]
+    if sub.empty:
+        return np.nan, np.nan, 0, 0, "", False
+
+    days_in_month = calendar.monthrange(year, month)[1]
+    expected_hours = days_in_month * 24
+    valid_hours_total = int(sub["valid_hours"].sum())
+    coverage_pct = round(valid_hours_total / expected_hours * 100.0, 1) if expected_hours else np.nan
+
+    valid_days = int((sub["valid_hours"] > 0).sum())
+    null_days = int((sub["valid_hours"] == 0).sum())
+
+    total = sub["precipitation_mm"].sum()
+    total = round(float(total), 1) if not pd.isna(total) else np.nan
+
+    last_day = sub["day"].max()
+    last_day_str = last_day.strftime("%Y-%m-%d") if last_day is not None else ""
+
+    last_calendar_day = date(year, month, days_in_month)
+    partial = (last_day is not None) and (last_day < last_calendar_day) and (valid_days > 0)
+
+    return total, coverage_pct, valid_days, null_days, last_day_str, bool(partial)
+
+def mask_s2_clouds(image):
+    scl = image.select(CLOUD_MASK_BAND)
+    return image.updateMask(scl.neq(3).And(scl.neq(8)).And(scl.neq(9)).And(scl.neq(10)))
+
+def get_s2(area, year, month):
+    start = f"{year}-{month:02d}-01"
+    end = f"{year}-12-31" if month == 12 else f"{year}-{month+1:02d}-01"
+
     s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED') \
-        .filterBounds(area).filterDate(start_date, end_date) \
-        .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', 30)).median().clip(area)
-    if s2.bandNames().size().getInfo() == 0:
-        return {'NDVI': np.nan, 'NDMI': np.nan, 'Radar_VV': np.nan}
-    ndvi = s2.normalizedDifference(['B8', 'B4']).rename('NDVI')
-    ndmi = s2.normalizedDifference(['B8', 'B11']).rename('NDMI')
-    s1 = ee.ImageCollection('COPERNICUS/S1_GRD') \
-        .filterBounds(area).filterDate(start_date, end_date) \
-        .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV')) \
-        .select('VV').median().clip(area)
-    combined = ndvi.addBands(ndmi).addBands(s1)
-    stats = combined.reduceRegion(reducer=ee.Reducer.mean(), geometry=area, scale=10, maxPixels=1e9)
-    return {
-        'NDVI': round(stats.get('NDVI').getInfo(), 3) if stats.get('NDVI').getInfo() else np.nan,
-        'NDMI': round(stats.get('NDMI').getInfo(), 3) if stats.get('NDMI').getInfo() else np.nan,
-        'Radar_VV': round(stats.get('VV').getInfo(), 3) if stats.get('VV').getInfo() else np.nan
+        .filterBounds(area).filterDate(start, end) \
+        .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', CLOUDY_PIXEL_FILTER)) \
+        .select(['B4', 'B8', 'B11', 'SCL']) \
+        .map(mask_s2_clouds)
+
+    n_acq = s2.size().getInfo()
+    if n_acq == 0:
+        return {
+            'NDVI_S2': np.nan, 'NDMI_S2': np.nan,
+            'S2_coverage_flag': 'No data', 'S2_flag': 'No data',
+            'S2_reason': '0 acquisitions after cloud filter',
+            'S2_valid_pct': 0.0, 'S2_valid_px': 0, 'S2_total_px': 0,
+            'S2_acquisitions': 0,
+            'S2_resolution': '10m NDVI / 20m NDMI',
+            'S2_cloud_mask': CLOUD_MASK_BAND,
+            'S2_thresholds': '80% High / 60% Usable / <60% Insufficient'
+        }
+
+    img = s2.median().clip(area)
+    ndvi = img.normalizedDifference(['B8', 'B4']).rename('NDVI')
+    ndmi = img.normalizedDifference(['B8', 'B11']).rename('NDMI')
+    combined = ndvi.addBands(ndmi)
+
+    total_px = ee.Image.constant(1).clip(area).reduceRegion(
+        reducer=ee.Reducer.count(), geometry=area, scale=10, maxPixels=1e9
+    ).get('constant').getInfo() or 0
+    valid_px = combined.select('NDVI').reduceRegion(
+        reducer=ee.Reducer.count(), geometry=area, scale=10, maxPixels=1e9
+    ).get('NDVI').getInfo() or 0
+    valid_pct = (valid_px / total_px * 100.0) if total_px else 0.0
+
+    if valid_pct >= S2_THRESHOLD_HIGH:
+        cov_flag = 'High'
+    elif valid_pct >= S2_THRESHOLD_USABLE:
+        cov_flag = 'Usable'
+    elif valid_px > 0:
+        cov_flag = 'Insufficient'
+    else:
+        cov_flag = 'No valid pixels'
+
+    reason = ''
+    if cov_flag == 'No valid pixels':
+        reason = f"0 valid pixels out of {total_px}"
+    elif cov_flag == 'Insufficient':
+        reason = f"Only {valid_px}/{total_px} valid ({valid_pct:.1f}%)"
+
+    base = {
+        'S2_coverage_flag': cov_flag,
+        'S2_valid_pct': round(valid_pct, 1),
+        'S2_valid_px': valid_px,
+        'S2_total_px': total_px,
+        'S2_acquisitions': n_acq,
+        'S2_resolution': '10m NDVI / 20m NDMI',
+        'S2_cloud_mask': CLOUD_MASK_BAND,
+        'S2_thresholds': '80% High / 60% Usable / <60% Insufficient'
     }
 
-# 10. Loop through all sites
-for site_id, site_info in sites.items():
-    prop_name = site_info['name']
-    print(f"\nProcessing {prop_name}...")
-    if len(site_info['coordinates']) == 1:
-        area = ee.Geometry.Polygon(site_info['coordinates'][0])
-    else:
-        area = ee.Geometry.MultiPolygon(site_info['coordinates'])
+    if cov_flag in ('Insufficient', 'No valid pixels'):
+        base.update({
+            'NDVI_S2': np.nan, 'NDMI_S2': np.nan,
+            'S2_flag': cov_flag, 'S2_reason': reason
+        })
+        return base
 
-    centroid = area.centroid().coordinates().getInfo()
-    lon = centroid[0]
-    lat = centroid[1]
-    
-    # Satellite Data
-    data_current = get_monthly_data(area, current_year, current_month)
-    data_prev = get_monthly_data(area, prev_year, current_month)
-    data_prev_prev = get_monthly_data(area, prev_prev_year, current_month)
-    
-    # Rainfall Data (10 years)
-    print("  Fetching 10-year rainfall from Bright Sky...")
-    rainfall_dict = fetch_brightsky_rainfall_10yr(lat, lon)
-    
-    # Save CSV (3 years)
-    csv_data = [
-        {'Year': current_year, 'Month': current_month, 'NDVI': data_current['NDVI'], 'NDMI': data_current['NDMI'], 'Radar_VV': data_current['Radar_VV'], 'Rainfall_mm': rainfall_dict.get(current_year, np.nan)},
-        {'Year': prev_year, 'Month': current_month, 'NDVI': data_prev['NDVI'], 'NDMI': data_prev['NDMI'], 'Radar_VV': data_prev['Radar_VV'], 'Rainfall_mm': rainfall_dict.get(prev_year, np.nan)},
-        {'Year': prev_prev_year, 'Month': current_month, 'NDVI': data_prev_prev['NDVI'], 'NDMI': data_prev_prev['NDMI'], 'Radar_VV': data_prev_prev['Radar_VV'], 'Rainfall_mm': rainfall_dict.get(prev_prev_year, np.nan)}
-    ]
-    df_csv = pd.DataFrame(csv_data)
-    csv_filename = os.path.join(output_dir, f'{prop_name.replace(" ", "_")}_Data_V5.4.csv')
-    df_csv.to_csv(csv_filename, index=False)
+    stats = combined.reduceRegion(
+        reducer=ee.Reducer.median(), geometry=area, scale=10, maxPixels=1e9
+    )
+    base.update({
+        'NDVI_S2': round(stats.get('NDVI').getInfo(), 3) if stats.get('NDVI').getInfo() else np.nan,
+        'NDMI_S2': round(stats.get('NDMI').getInfo(), 3) if stats.get('NDMI').getInfo() else np.nan,
+        'S2_flag': cov_flag,
+        'S2_reason': ''
+    })
+    return base
 
-    # Generate Chart
-    chart_filename = f'temp_chart_{prop_name.replace(" ", "_")}.png'
-    plt.figure(figsize=(8, 3))
-    # Filter out NaN values for plotting
-    years = [y for y in range(2017, 2027)]
-    rain_values = [rainfall_dict.get(y, np.nan) for y in years]
-    valid_years = [y for y, r in zip(years, rain_values) if not pd.isna(r)]
-    valid_rain = [r for r in rain_values if not pd.isna(r)]
-    plt.plot(valid_years, valid_rain, color='blue', marker='o')
-    plt.title(f"{prop_name} - 10 Year Rainfall Trend (Month {current_month})")
-    plt.xlabel("Year"); plt.ylabel("Rainfall (mm)"); plt.grid(True)
-    plt.xticks(valid_years)
-    plt.savefig(chart_filename, bbox_inches='tight')
-    plt.close()
+def get_s1(area, year, month):
+    start = f"{year}-{month:02d}-01"
+    end = f"{year}-12-31" if month == 12 else f"{year}-{month+1:02d}-01"
 
-    # Generate PDF
-    pdf = PDF()
-    pdf.add_page()
-    pdf.set_font('Helvetica', 'B', 14)
-    pdf.cell(0, 10, f'Property: {prop_name}', new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(2)
-    
-    pdf.set_font('Helvetica', 'B', 11)
-    pdf.cell(0, 8, 'Latest Observations:', new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font('Helvetica', '', 10)
-    pdf.cell(0, 6, f"NDVI: {data_current['NDVI']} | NDMI: {data_current['NDMI']} | Radar: {data_current['Radar_VV']} | Rain: {rainfall_dict.get(current_year, 'No Data')} mm", new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(2)
+    s1 = ee.ImageCollection('COPERNICUS/S1_GRD') \
+        .filterBounds(area).filterDate(start, end) \
+        .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV')) \
+        .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH')) \
+        .filter(ee.Filter.eq('orbitProperties_pass', S1_ORBIT_PASS)) \
+        .select(['VV', 'VH', 'angle'])
 
-    # 3-Year Table
-    pdf.set_font('Helvetica', 'B', 10)
-    pdf.cell(0, 8, 'Three-Year Comparison:', new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font('Helvetica', 'B', 9)
-    pdf.cell(30, 7, 'Year', border=1)
-    pdf.cell(35, 7, 'NDVI', border=1)
-    pdf.cell(35, 7, 'NDMI', border=1)
-    pdf.cell(35, 7, 'Rainfall', border=1)
-    pdf.ln()
-    pdf.set_font('Helvetica', '', 9)
-    for row in csv_data:
-        pdf.cell(30, 7, str(row['Year']), border=1)
-        pdf.cell(35, 7, str(row['NDVI']), border=1)
-        pdf.cell(35, 7, str(row['NDMI']), border=1)
-        pdf.cell(35, 7, str(row['Rainfall_mm']), border=1)
+    n_acq = s1.size().getInfo()
+    if n_acq == 0:
+        return {
+            'VV_S1': np.nan, 'VH_S1': np.nan, 'VV_minus_VH': np.nan,
+            'S1_flag': 'No data',
+            'S1_quality_note': 'No acquisitions',
+            'S1_season_flag': 'Check snow/frozen' if month in (11, 12, 1, 2) else '',
+            'S1_incidence_angle': np.nan,
+            'S1_orbit': S1_ORBIT_PASS,
+            'S1_pixels': 0, 'S1_acquisitions': 0,
+            'S1_resolution': '10m'
+        }
+
+    img = s1.median().clip(area)
+    stats = img.select(['VV', 'VH']).reduceRegion(
+        reducer=ee.Reducer.median(), geometry=area, scale=10, maxPixels=1e9
+    )
+    vv = round(stats.get('VV').getInfo(), 3) if stats.get('VV').getInfo() else np.nan
+    vh = round(stats.get('VH').getInfo(), 3) if stats.get('VH').getInfo() else np.nan
+    inc = s1.select('angle').mean().reduceRegion(
+        reducer=ee.Reducer.mean(), geometry=area, scale=10, maxPixels=1e9
+    ).get('angle').getInfo()
+    count = img.select('VV').reduceRegion(
+        reducer=ee.Reducer.count(), geometry=area, scale=10, maxPixels=1e9
+    ).get('VV').getInfo() or 0
+
+    flag = 'OK'
+    if inc is not None and inc > 45:
+        flag = 'High incidence angle'
+
+    if (not pd.isna(vv) and vv < S1_VV_MIN) or (not pd.isna(vh) and vh < S1_VH_MIN):
+        flag = 'Suspicious low backscatter'
+        vv = np.nan
+        vh = np.nan
+
+    note = 'Surface roughness and flooding not assessed (requires DEM/hydrology).'
+    season_flag = 'Check snow/frozen' if month in (11, 12, 1, 2) else ''
+    if season_flag:
+        note += ' Seasonal caution: Check snow/frozen.'
+
+    return {
+        'VV_S1': vv, 'VH_S1': vh,
+        'VV_minus_VH': round(vv - vh, 3) if (not pd.isna(vv) and not pd.isna(vh)) else np.nan,
+        'S1_flag': flag,
+        'S1_quality_note': note,
+        'S1_season_flag': season_flag,
+        'S1_incidence_angle': round(inc, 1) if inc is not None else np.nan,
+        'S1_orbit': S1_ORBIT_PASS,
+        'S1_pixels': count, 'S1_acquisitions': n_acq,
+        'S1_resolution': '10m'
+    }
+
+def rain_stats(df, year, month, source):
+    sub = df[(df["Year"] == year) & (df["Month"] == month) & (df["source"] == source)]
+    if sub.empty:
+        return np.nan, np.nan, 0, 0
+    return round(sub["precipitation_mm"].sum(),1), round(sub["coverage_percent"].mean(),1), int(sub["precipitation_mm"].notna().sum()), int(sub["precipitation_mm"].isna().sum())
+
+def rain_status(valid_days, null_days, year, month, source_kind):
+    total = valid_days + null_days
+    if total == 0:
+        return "Not released" if source_kind == "RADKLIM" else "Not available"
+    if null_days == 0 and valid_days > 0:
+        return "Full"
+    if valid_days > 0 and null_days > 0:
+        return f"Partial - gaps ({null_days}d)"
+    return "No valid days"
+
+def apply_temporal_outlier(df, threshold=OUTLIER_THRESHOLD):
+    df = df.copy()
+    for month in df['month'].unique():
+        sub = df[df['month'] == month]
+        valid = sub['NDVI_S2'].notna()
+        if valid.sum() >= 3:
+            med_ndvi = sub.loc[valid, 'NDVI_S2'].median()
+            med_ndmi = sub.loc[valid, 'NDMI_S2'].median()
+            for i, row in sub[valid].iterrows():
+                if abs(row['NDVI_S2'] - med_ndvi) > threshold or abs(row['NDMI_S2'] - med_ndmi) > threshold:
+                    df.at[i, 'S2_flag'] = 'Potential artifact'
+                    df.at[i, 'S2_reason'] = f'Deviation from median > {threshold}'
+                    df.at[i, 'NDVI_S2'] = np.nan
+                    df.at[i, 'NDMI_S2'] = np.nan
+    return df
+
+class PDF(FPDF):
+    def header(self):
+        self.set_font('Helvetica', 'B', 15)
+        self.cell(0, 10, 'eMission-X Environmental Monitoring', align='C')
+        self.ln(8)
+
+def fmt(val, unit=""):
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "not available"
+    if unit:
+        return f"{val} {unit}"
+    return str(val)
+
+def short_s2_reason(s2_flag, s2_reason, valid_px, total_px):
+    if s2_flag == 'Potential artifact':
+        return "Potential artifact - outlier check"
+    if s2_flag == 'No data':
+        return "No data - 0 acquisitions"
+    if s2_flag == 'No valid pixels':
+        return "No valid pixels"
+    if s2_flag == 'Insufficient':
+        if valid_px is not None and total_px is not None and not pd.isna(valid_px) and not pd.isna(total_px):
+            return f"Insufficient coverage - {int(valid_px)}/{int(total_px)} valid px"
+        return "Insufficient coverage"
+    return s2_flag or "not available"
+
+def rain_cell_text(mm, status):
+    """RADKLIM/RADOLAN table cell: carry status when not Full."""
+    if status and str(status).startswith("Not"):
+        if status == "Not released":
+            return "not yet released"
+        return "not available"
+    if pd.isna(mm):
+        return "not available"
+    if status and str(status).startswith("Partial"):
+        # "Partial - gaps (6d)" -> "26.2 mm (6d gap)"
+        try:
+            n = str(status).split("(")[1].split("d")[0]
+            return f"{mm} mm ({n}d gap)"
+        except Exception:
+            return f"{mm} mm"
+    return fmt(mm)
+
+COL_ORDER = [
+    'site_id','site_name','year','month',
+    'geometry_area_m2','official_area_m2',
+    'NDVI_S2','NDMI_S2',
+    'S2_coverage_flag','S2_flag','S2_reason',
+    'S2_valid_pct','S2_valid_px','S2_total_px','S2_acquisitions',
+    'S2_resolution','S2_cloud_mask','S2_thresholds',
+    'VV_S1','VH_S1','VV_minus_VH',
+    'S1_flag','S1_quality_note','S1_season_flag',
+    'S1_incidence_angle','S1_orbit','S1_pixels','S1_acquisitions','S1_resolution',
+    'RADKLIM_mm','RADKLIM_coverage_pct','RADKLIM_valid_days','RADKLIM_null_days','RADKLIM_status',
+    'RADOLAN_mm','RADOLAN_coverage_pct','RADOLAN_valid_days','RADOLAN_null_days','RADOLAN_status',
+    'BRIGHTSKY_mm','BRIGHTSKY_coverage_pct','BRIGHTSKY_valid_days','BRIGHTSKY_null_days',
+    'BRIGHTSKY_last_day_covered','BRIGHTSKY_partial_month',
+    'api_release'
+]
+
+def checkpoint_paths(sid):
+    csv_path = os.path.join(OUTPUT_DIR, f"{sid}_monitoring_full.csv")
+    pdf_path = os.path.join(OUTPUT_DIR, f"{sid}_report_{REPORTING_YEAR}-{REPORTING_MONTH:02d}.pdf")
+    return csv_path, pdf_path
+
+def is_done(sid):
+    csv_path, pdf_path = checkpoint_paths(sid)
+    return os.path.exists(csv_path) and os.path.exists(pdf_path)
+
+run_metadata = {
+    'run_timestamp_utc': now_utc.isoformat(),
+    'reporting_period': f"{REPORTING_MONTH:02d}/{REPORTING_YEAR}",
+    'api_release': API_RELEASE,
+    'project_id': PROJECT_ID,
+    'force_rerun': FORCE_RERUN,
+    'sites_skipped': [],
+    'sites_processed': [],
+    'sites_failed': [],
+    'years': [min(YEARS), max(YEARS)],
+    'months': [min(MONTHS), max(MONTHS)],
+    'attribution': 'DWD CC BY 4.0, processed by eMission-X gGmbH; Bright Sky (DWD)',
+    'parameters': {
+        's2_threshold_high': S2_THRESHOLD_HIGH,
+        's2_threshold_usable': S2_THRESHOLD_USABLE,
+        'outlier_threshold': OUTLIER_THRESHOLD,
+        'cloudy_pixel_filter': CLOUDY_PIXEL_FILTER,
+        'cloud_mask_band': CLOUD_MASK_BAND,
+        's1_orbit_pass': S1_ORBIT_PASS,
+        's1_vv_min': S1_VV_MIN,
+        's1_vh_min': S1_VH_MIN
+    }
+}
+
+def save_metadata():
+    with open(os.path.join(OUTPUT_DIR, 'run_metadata.json'), 'w', encoding='utf-8') as f:
+        json.dump(run_metadata, f, indent=2)
+
+for sid, site in sites.items():
+    site_name = site['site_name']
+
+    if sid in FORCE_RERUN:
+        print(f"\n[FORCE RERUN] {site_name} ({sid}) - will reprocess")
+    elif is_done(sid):
+        print(f"\n[SKIP] {site_name} ({sid}) - CSV and PDF already exist")
+        run_metadata['sites_skipped'].append(sid)
+        save_metadata()
+        continue
+
+    print(f"\n[PROCESS] {site_name} ({sid})")
+    try:
+        coords = site['coords']
+        area = ee.Geometry.Polygon(coords[0]) if len(coords) == 1 else ee.Geometry.MultiPolygon(coords)
+
+        df_rain = get_site_rain(sid)
+
+        centroid = area.centroid().coordinates().getInfo()
+        lon, lat = centroid[0], centroid[1]
+        df_bs = get_brightsky_daily(lat, lon)
+
+        rows = []
+        for year in YEARS:
+            for month in MONTHS:
+                print(f"  {sid} {year}-{month:02d}...", flush=True)
+                s2 = get_s2(area, year, month)
+                s1 = get_s1(area, year, month)
+
+                rk_total, rk_cov, rk_valid, rk_null = rain_stats(df_rain, year, month, "DWD_RADKLIM_RW_2017.002")
+                ro_total, ro_cov, ro_valid, ro_null = rain_stats(df_rain, year, month, "DWD_RADOLAN_SF")
+                bs_total, bs_cov, bs_valid, bs_null, bs_last_day, bs_partial = brightsky_month_stats(df_bs, year, month)
+
+                rows.append({
+                    'site_id': sid, 'site_name': site_name,
+                    'year': year, 'month': month,
+                    'geometry_area_m2': site.get('geometry_area_m2'),
+                    'official_area_m2': site.get('official_area_m2'),
+                    **s2, **s1,
+                    'RADKLIM_mm': rk_total, 'RADKLIM_coverage_pct': rk_cov,
+                    'RADKLIM_valid_days': rk_valid, 'RADKLIM_null_days': rk_null,
+                    'RADKLIM_status': rain_status(rk_valid, rk_null, year, month, "RADKLIM"),
+                    'RADOLAN_mm': ro_total, 'RADOLAN_coverage_pct': ro_cov,
+                    'RADOLAN_valid_days': ro_valid, 'RADOLAN_null_days': ro_null,
+                    'RADOLAN_status': rain_status(ro_valid, ro_null, year, month, "RADOLAN"),
+                    'BRIGHTSKY_mm': bs_total, 'BRIGHTSKY_coverage_pct': bs_cov,
+                    'BRIGHTSKY_valid_days': bs_valid, 'BRIGHTSKY_null_days': bs_null,
+                    'BRIGHTSKY_last_day_covered': bs_last_day,
+                    'BRIGHTSKY_partial_month': bs_partial,
+                    'api_release': API_RELEASE
+                })
+
+        df_site = pd.DataFrame(rows)
+        df_site = apply_temporal_outlier(df_site)
+        df_site = df_site[COL_ORDER]
+
+        csv_path, pdf_path = checkpoint_paths(sid)
+        df_site.to_csv(csv_path, index=False)
+        print(f"  Saved CSV: {csv_path}")
+
+        rep = df_site[(df_site['year'] == REPORTING_YEAR) & (df_site['month'] == REPORTING_MONTH)]
+        if rep.empty:
+            print("  No data for reporting month, skipping PDF.")
+            run_metadata['sites_processed'].append(sid)
+            save_metadata()
+            continue
+        r = rep.iloc[0]
+
+        pdf = PDF()
+        pdf.add_page()
+        pdf.set_font('Helvetica', 'B', 13)
+        pdf.cell(0, 8, f"Property: {site_name}", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font('Helvetica', '', 9)
+        pdf.cell(0, 6, f"Reporting Period: {REPORTING_MONTH:02d}/{REPORTING_YEAR}", new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(0, 6, f"Generated: {now_utc.strftime('%Y-%m-%d %H:%M UTC')}", new_x="LMARGIN", new_y="NEXT")
+        pdf.cell(0, 6, f"API release: {API_RELEASE}", new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1)
+
+        pdf.set_font('Helvetica', 'B', 10)
+        pdf.cell(0, 6, "Latest Observations", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font('Helvetica', '', 8)
+        pdf.multi_cell(0, 4,
+            f"NDVI: {fmt(r['NDVI_S2'])} | NDMI: {fmt(r['NDMI_S2'])} (S2 flag: {r['S2_flag']})\n"
+            f"VV: {fmt(r['VV_S1'], 'dB')} | VH: {fmt(r['VH_S1'], 'dB')} | VV-VH: {fmt(r['VV_minus_VH'], 'dB')} (S1 flag: {r['S1_flag']})\n"
+            f"Rainfall: RADKLIM {fmt(r['RADKLIM_mm'], 'mm')} | RADOLAN {fmt(r['RADOLAN_mm'], 'mm')} | Bright Sky {fmt(r['BRIGHTSKY_mm'], 'mm')}"
+        )
+        pdf.ln(1)
+
+        pdf.set_font('Helvetica', 'B', 10)
+        pdf.cell(0, 6, "Three-Year Comparison", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font('Helvetica', 'B', 7)
+        headers = ['Year','NDVI','NDMI','S2_flag','VV','VH','RADKLIM','RADOLAN','BrightSky']
+        widths = [15,18,18,26,18,18,22,22,22]
+        for h, w in zip(headers, widths):
+            pdf.cell(w, 5, h, border=1)
         pdf.ln()
+        pdf.set_font('Helvetica', '', 7)
+        gap_notes = []
+        for y in [REPORTING_YEAR, REPORTING_YEAR-1, REPORTING_YEAR-2]:
+            row = df_site[(df_site['year'] == y) & (df_site['month'] == REPORTING_MONTH)]
+            if row.empty:
+                continue
+            row = row.iloc[0]
+            rk_text = rain_cell_text(row['RADKLIM_mm'], row.get('RADKLIM_status', ''))
+            ro_text = rain_cell_text(row['RADOLAN_mm'], row.get('RADOLAN_status', ''))
+            vals = [str(y), fmt(row['NDVI_S2']), fmt(row['NDMI_S2']), str(row['S2_flag']),
+                    fmt(row['VV_S1']), fmt(row['VH_S1']),
+                    rk_text, ro_text, fmt(row['BRIGHTSKY_mm'])]
+            for v, w in zip(vals, widths):
+                pdf.cell(w, 5, v, border=1)
+            pdf.ln()
+            if pd.isna(row['NDVI_S2']):
+                reason = short_s2_reason(str(row['S2_flag']), str(row['S2_reason']) if not pd.isna(row['S2_reason']) else '', row['S2_valid_px'], row['S2_total_px'])
+                gap_notes.append(f"{y}-{REPORTING_MONTH:02d}: {reason}")
+        if gap_notes:
+            pdf.set_font('Helvetica', 'I', 6)
+            pdf.multi_cell(0, 3, "Gaps in the table above: " + "; ".join(gap_notes))
+        pdf.ln(1)
 
-    # Add Chart
-    pdf.image(chart_filename, x=15, w=120)
-    
-    output_filename = os.path.join(output_dir, f'{prop_name.replace(" ", "_")}_Report_V5.4.pdf')
-    pdf.output(output_filename)
-    
-    if os.path.exists(chart_filename): os.remove(chart_filename)
-    print(f"✅ Saved {prop_name} (Rain: {rainfall_dict.get(current_year, 'NaN')} mm)")
+        sub_month = df_site[df_site['month'] == REPORTING_MONTH].sort_values('year')
+        chart1 = os.path.join(OUTPUT_DIR, f"temp_{sid}_veg.png")
+        chart2 = os.path.join(OUTPUT_DIR, f"temp_{sid}_rain.png")
 
-print("\nAll properties processed successfully with V5.4 Bright Sky & 10-year charts!")
+        plt.figure(figsize=(6, 2.0))
+        plt.plot(sub_month['year'], sub_month['NDVI_S2'], marker='o', color='green', label='NDVI')
+        plt.plot(sub_month['year'], sub_month['NDMI_S2'], marker='^', color='purple', label='NDMI')
+        plt.title(f"{site_name} - {REPORTING_MONTH:02d} NDVI/NDMI trend", fontsize=8)
+        plt.xlabel("Year", fontsize=7); plt.ylabel("Value", fontsize=7)
+        plt.tick_params(labelsize=6); plt.grid(True); plt.legend(fontsize=6)
+        plt.tight_layout(); plt.savefig(chart1, dpi=120); plt.close()
+
+        plt.figure(figsize=(6, 2.0))
+        plt.plot(sub_month['year'], sub_month['RADKLIM_mm'], marker='o', color='blue', label='RADKLIM')
+        plt.plot(sub_month['year'], sub_month['RADOLAN_mm'], marker='s', color='orange', label='RADOLAN')
+        plt.plot(sub_month['year'], sub_month['BRIGHTSKY_mm'], marker='d', color='teal', label='Bright Sky')
+        plt.title(f"{site_name} - {REPORTING_MONTH:02d} rainfall trend", fontsize=8)
+        plt.xlabel("Year", fontsize=7); plt.ylabel("mm", fontsize=7)
+        plt.tick_params(labelsize=6); plt.grid(True); plt.legend(fontsize=6)
+        plt.tight_layout(); plt.savefig(chart2, dpi=120); plt.close()
+
+        pdf.image(chart1, x=15, w=175)
+        pdf.image(chart2, x=15, w=175)
+
+        pdf.set_font('Helvetica', 'B', 8)
+        pdf.cell(0, 5, "Automated Summary (observations only)", new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font('Helvetica', '', 7)
+        summary = (
+            f"In {REPORTING_MONTH:02d}/{REPORTING_YEAR}, NDVI is {fmt(r['NDVI_S2'])} and NDMI is {fmt(r['NDMI_S2'])} "
+            f"(S2 flag: {r['S2_flag']}). Sentinel-1 VV is {fmt(r['VV_S1'], 'dB')} and VH is {fmt(r['VH_S1'], 'dB')} "
+            f"(S1 flag: {r['S1_flag']}). RADKLIM is {fmt(r['RADKLIM_mm'], 'mm')}, RADOLAN is {fmt(r['RADOLAN_mm'], 'mm')}, "
+            f"Bright Sky is {fmt(r['BRIGHTSKY_mm'], 'mm')}."
+        )
+        pdf.multi_cell(0, 3.5, summary)
+        pdf.ln(1)
+
+        pdf.set_font('Helvetica', 'I', 6)
+        pdf.multi_cell(0, 3,
+            "Data quality: S2 thresholds 80% High / 60% Usable / <60% Insufficient; resolution 10m NDVI / 20m NDMI; "
+            "cloud mask SCL; outlier threshold 0.25; S1 orbit DESCENDING; roughness/flooding not assessed; "
+            "snow/frozen caution Nov-Feb; S1 low backscatter check (VV<-25 dB, VH<-30 dB); "
+            "RADKLIM, RADOLAN, Bright Sky kept separate; null=NaN. Optical missing not replaced by S1. "
+            "Attribution: DWD CC BY 4.0, processed by eMission-X gGmbH; Bright Sky (DWD)."
+        )
+
+        pdf.output(pdf_path)
+        print(f"  Saved PDF: {pdf_path}")
+
+        if os.path.exists(chart1): os.remove(chart1)
+        if os.path.exists(chart2): os.remove(chart2)
+
+        run_metadata['sites_processed'].append(sid)
+        save_metadata()
+
+    except Exception as e:
+        print(f"  ERROR processing {site_name}: {e}")
+        run_metadata['sites_failed'].append({'site_id': sid, 'error': str(e)})
+        save_metadata()
+
+save_metadata()
+print("\nAll sites complete.")
+print(f"Processed: {run_metadata['sites_processed']}")
+print(f"Skipped: {run_metadata['sites_skipped']}")
+print(f"Failed: {run_metadata['sites_failed']}")
