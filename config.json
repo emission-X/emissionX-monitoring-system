@@ -1,30 +1,5 @@
 {
   "project_id": "emissionx-cloud",
   "output_dir": "results",
-  "properties": [
-    {
-      "name": "Klein Breesen",
-      "type": "peatland",
-      "bounding_box": [12.5060, 54.2925, 12.5068, 54.2931],
-      "control_site": "Müritz National Park"
-    },
-    {
-      "name": "Kückenshagen",
-      "type": "woodland",
-      "geojson_file": "data/kueckenshagen.geojson",
-      "control_site": null
-    },
-    {
-      "name": "Wusseken W112",
-      "type": "woodland",
-      "geojson_file": "data/w112.geojson",
-      "control_site": null
-    },
-    {
-      "name": "Müritz National Park",
-      "type": "control_site",
-      "bounding_box": [12.8000, 53.4000, 12.8100, 53.4100],
-      "control_site": null
-    }
-  ]
+  "master_geojson": "data/emissionx_master.geojson"
 }
