@@ -1,0 +1,42 @@
+{
+  "run_timestamp_utc": "2026-12-19T17:16:10.075452+00:00",
+  "reporting_period": "11/2026",
+  "api_release": "20261214T222221730869Z",
+  "project_id": "emissionx-cloud",
+  "batch": [
+    "oberreidenbach",
+    "tauche",
+    "viecheln",
+    "wusseken",
+    "zernin"
+  ],
+  "force_rerun": [],
+  "sites_skipped": [],
+  "sites_processed": [
+    "wusseken",
+    "viecheln",
+    "zernin",
+    "tauche",
+    "oberreidenbach"
+  ],
+  "sites_failed": [],
+  "years": [
+    2017,
+    2026
+  ],
+  "months": [
+    1,
+    12
+  ],
+  "attribution": "DWD CC BY 4.0, processed by eMission-X gGmbH; Bright Sky (DWD)",
+  "parameters": {
+    "s2_threshold_high": 80.0,
+    "s2_threshold_usable": 60.0,
+    "outlier_threshold": 0.25,
+    "cloudy_pixel_filter": 50,
+    "cloud_mask_band": "SCL",
+    "s1_orbit_pass": "DESCENDING",
+    "s1_vv_min": -25.0,
+    "s1_vh_min": -30.0
+  }
+}
