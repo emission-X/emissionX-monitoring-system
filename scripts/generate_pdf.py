@@ -1,6 +1,7 @@
 # eMission-X Monitoring - PDF regeneration from existing CSVs
 # Reads results/<site_id>_monitoring_full.csv, writes results/<site_id>_report_YYYY-MM.pdf
-# No GEE, no network. Applies RADKLIM/RADOLAN status in the 3-year table.
+# No GEE, no network.
+# Wording: Latest Observations + summary use rain_cell_text with add_unit=True for RADKLIM/RADOLAN.
 
 import os
 import json
@@ -51,7 +52,7 @@ def short_s2_reason(s2_flag, s2_reason, valid_px, total_px):
         return "Insufficient coverage"
     return s2_flag or "not available"
 
-def rain_cell_text(mm, status):
+def rain_cell_text(mm, status, add_unit=False):
     """RADKLIM/RADOLAN cell text, carries status when not Full."""
     if status is not None and not pd.isna(status):
         s = str(status)
@@ -69,7 +70,7 @@ def rain_cell_text(mm, status):
                 return f"{mm} mm"
     if pd.isna(mm):
         return "not available"
-    return fmt(mm)
+    return f"{fmt(mm)} mm" if add_unit else fmt(mm)
 
 def build_pdf_for_site(df_site, site_name, sid, api_release):
     rep = df_site[(df_site['year'] == REPORTING_YEAR) & (df_site['month'] == REPORTING_MONTH)]
@@ -77,6 +78,9 @@ def build_pdf_for_site(df_site, site_name, sid, api_release):
         print(f"  {sid}: no reporting month row, skipping")
         return None
     r = rep.iloc[0]
+
+    rk_text_latest = rain_cell_text(r['RADKLIM_mm'], r.get('RADKLIM_status', ''), add_unit=True)
+    ro_text_latest = rain_cell_text(r['RADOLAN_mm'], r.get('RADOLAN_status', ''), add_unit=True)
 
     pdf = PDF()
     pdf.add_page()
@@ -94,7 +98,7 @@ def build_pdf_for_site(df_site, site_name, sid, api_release):
     pdf.multi_cell(0, 4,
         f"NDVI: {fmt(r['NDVI_S2'])} | NDMI: {fmt(r['NDMI_S2'])} (S2 flag: {r['S2_flag']})\n"
         f"VV: {fmt(r['VV_S1'], 'dB')} | VH: {fmt(r['VH_S1'], 'dB')} | VV-VH: {fmt(r['VV_minus_VH'], 'dB')} (S1 flag: {r['S1_flag']})\n"
-        f"Rainfall: RADKLIM {fmt(r['RADKLIM_mm'], 'mm')} | RADOLAN {fmt(r['RADOLAN_mm'], 'mm')} | Bright Sky {fmt(r['BRIGHTSKY_mm'], 'mm')}"
+        f"Rainfall: RADKLIM {rk_text_latest} | RADOLAN {ro_text_latest} | Bright Sky {fmt(r['BRIGHTSKY_mm'], 'mm')}"
     )
     pdf.ln(1)
 
@@ -113,8 +117,8 @@ def build_pdf_for_site(df_site, site_name, sid, api_release):
         if row.empty:
             continue
         row = row.iloc[0]
-        rk_text = rain_cell_text(row['RADKLIM_mm'], row.get('RADKLIM_status', np.nan))
-        ro_text = rain_cell_text(row['RADOLAN_mm'], row.get('RADOLAN_status', np.nan))
+        rk_text = rain_cell_text(row['RADKLIM_mm'], row.get('RADKLIM_status', ''))
+        ro_text = rain_cell_text(row['RADOLAN_mm'], row.get('RADOLAN_status', ''))
         vals = [str(y), fmt(row['NDVI_S2']), fmt(row['NDMI_S2']), str(row['S2_flag']),
                 fmt(row['VV_S1']), fmt(row['VH_S1']),
                 rk_text, ro_text, fmt(row['BRIGHTSKY_mm'])]
@@ -122,9 +126,7 @@ def build_pdf_for_site(df_site, site_name, sid, api_release):
             pdf.cell(w, 5, v, border=1)
         pdf.ln()
         if pd.isna(row['NDVI_S2']):
-            reason = short_s2_reason(str(row['S2_flag']),
-                                     str(row['S2_reason']) if not pd.isna(row['S2_reason']) else '',
-                                     row['S2_valid_px'], row['S2_total_px'])
+            reason = short_s2_reason(str(row['S2_flag']), str(row['S2_reason']) if not pd.isna(row['S2_reason']) else '', row['S2_valid_px'], row['S2_total_px'])
             gap_notes.append(f"{y}-{REPORTING_MONTH:02d}: {reason}")
     if gap_notes:
         pdf.set_font('Helvetica', 'I', 6)
@@ -161,7 +163,7 @@ def build_pdf_for_site(df_site, site_name, sid, api_release):
     summary = (
         f"In {REPORTING_MONTH:02d}/{REPORTING_YEAR}, NDVI is {fmt(r['NDVI_S2'])} and NDMI is {fmt(r['NDMI_S2'])} "
         f"(S2 flag: {r['S2_flag']}). Sentinel-1 VV is {fmt(r['VV_S1'], 'dB')} and VH is {fmt(r['VH_S1'], 'dB')} "
-        f"(S1 flag: {r['S1_flag']}). RADKLIM is {fmt(r['RADKLIM_mm'], 'mm')}, RADOLAN is {fmt(r['RADOLAN_mm'], 'mm')}, "
+        f"(S1 flag: {r['S1_flag']}). RADKLIM is {rk_text_latest}, RADOLAN is {ro_text_latest}, "
         f"Bright Sky is {fmt(r['BRIGHTSKY_mm'], 'mm')}."
     )
     pdf.multi_cell(0, 3.5, summary)
