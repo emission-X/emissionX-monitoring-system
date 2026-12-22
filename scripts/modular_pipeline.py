@@ -1,6 +1,7 @@
 # eMission-X Monitoring Pipeline
 # Processes all sites in the master GeoJSON.
 # Outputs: results/<site_id>_monitoring_full.csv, results/<site_id>_report_YYYY-MM.pdf
+# Produces: S2/S1 usable columns + 30/60/90d rolling rainfall columns directly in the CSV.
 
 import ee
 import requests
@@ -9,14 +10,13 @@ import os
 import calendar
 import pandas as pd
 import numpy as np
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone, date, timedelta
 from fpdf import FPDF
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 # ---------- CONFIG ----------
-# Sites to force re-run even if checkpoint files exist. Leave empty normally.
 FORCE_RERUN = []
 # Checkpoint: site skipped only if BOTH CSV and PDF exist.
 # ---------- END CONFIG ----------
@@ -38,6 +38,8 @@ S1_ORBIT_PASS = "DESCENDING"
 S1_VV_MIN = -25.0
 S1_VH_MIN = -30.0
 BRIGHTSKY_UA = "eMissionX-Monitoring (contact: aamna@emission-x.eco)"
+ROLLING_WINDOWS = [30, 60, 90]
+ROLLING_VALID_THRESHOLD = 0.90
 
 now_utc = datetime.now(timezone.utc)
 if now_utc.month == 1:
@@ -144,7 +146,7 @@ def get_brightsky_daily(lat, lon):
             "tz": "UTC", "units": "dwd"
         }
         try:
-            r = requests.get(base_url, params=params, headers=headers, timeout=30)
+            r = requests.get(base_url, params=params, headers=headers, timeout=300)
             r.raise_for_status()
             data = r.json()
             recs = data.get("weather", [])
@@ -352,6 +354,41 @@ def get_s1(area, year, month):
         'S1_resolution': '10m'
     }
 
+def s2_usable_from_row(row):
+    """Derive S2_usable_for_analysis + reason from an S2 result dict."""
+    ndvi = row.get("NDVI_S2")
+    ndmi = row.get("NDMI_S2")
+    flag = str(row.get("S2_flag", ""))
+    if pd.isna(ndvi) or pd.isna(ndmi):
+        if flag == "No data":
+            return False, "No data - 0 acquisitions"
+        if flag == "No valid pixels":
+            return False, "No valid pixels"
+        if flag == "Insufficient":
+            return False, "Insufficient coverage"
+        if flag == "Potential artifact":
+            return False, "Potential artifact - outlier check"
+        return False, f"Missing value ({flag})"
+    if flag in ("High", "Usable"):
+        return True, ""
+    return False, f"Unusable flag: {flag}"
+
+def s1_usable_from_row(row):
+    vv = row.get("VV_S1")
+    vh = row.get("VH_S1")
+    flag = str(row.get("S1_flag", ""))
+    if pd.isna(vv) or pd.isna(vh):
+        if flag == "No data":
+            return False, "No data - 0 acquisitions"
+        if flag == "Suspicious low backscatter":
+            return False, "Suspicious low backscatter"
+        return False, f"Missing value ({flag})"
+    if flag == "OK":
+        return True, ""
+    if flag == "High incidence angle":
+        return True, ""
+    return False, f"Unusable flag: {flag}"
+
 def rain_stats(df, year, month, source):
     sub = df[(df["Year"] == year) & (df["Month"] == month) & (df["source"] == source)]
     if sub.empty:
@@ -367,6 +404,23 @@ def rain_status(valid_days, null_days, year, month, source_kind):
     if valid_days > 0 and null_days > 0:
         return f"Partial - gaps ({null_days}d)"
     return "No valid days"
+
+def rolling_total_end(daily_day_mm, end_date, window):
+    """
+    daily_day_mm: DataFrame with columns 'day' (date) and 'precipitation_mm'
+    Returns (total_mm, valid_days) or (NaN, valid_days) if < threshold.
+    """
+    if daily_day_mm is None or daily_day_mm.empty:
+        return np.nan, 0
+    start = end_date - timedelta(days=window - 1)
+    sub = daily_day_mm[(daily_day_mm["day"] >= start) & (daily_day_mm["day"] <= end_date)]
+    vd = int(sub["precipitation_mm"].notna().sum())
+    if vd / window >= ROLLING_VALID_THRESHOLD:
+        return round(float(sub["precipitation_mm"].sum()), 1), vd
+    return np.nan, vd
+
+def last_day_of_month(year, month):
+    return date(year, month, calendar.monthrange(year, month)[1])
 
 def apply_temporal_outlier(df, threshold=OUTLIER_THRESHOLD):
     df = df.copy()
@@ -411,20 +465,23 @@ def short_s2_reason(s2_flag, s2_reason, valid_px, total_px):
     return s2_flag or "not available"
 
 def rain_cell_text(mm, status):
-    """RADKLIM/RADOLAN table cell: carry status when not Full."""
-    if status and str(status).startswith("Not"):
-        if status == "Not released":
+    """RADKLIM/RADOLAN cell text, carries status when not Full."""
+    if status is not None and not pd.isna(status):
+        s = str(status)
+        if s == "Not released":
             return "not yet released"
-        return "not available"
+        if s == "Not available":
+            return "not available"
+        if s.startswith("Partial"):
+            if pd.isna(mm):
+                return "not available"
+            try:
+                n = s.split("(")[1].split("d")[0]
+                return f"{mm} mm ({n}d gap)"
+            except Exception:
+                return f"{mm} mm"
     if pd.isna(mm):
         return "not available"
-    if status and str(status).startswith("Partial"):
-        # "Partial - gaps (6d)" -> "26.2 mm (6d gap)"
-        try:
-            n = str(status).split("(")[1].split("d")[0]
-            return f"{mm} mm ({n}d gap)"
-        except Exception:
-            return f"{mm} mm"
     return fmt(mm)
 
 COL_ORDER = [
@@ -434,13 +491,24 @@ COL_ORDER = [
     'S2_coverage_flag','S2_flag','S2_reason',
     'S2_valid_pct','S2_valid_px','S2_total_px','S2_acquisitions',
     'S2_resolution','S2_cloud_mask','S2_thresholds',
+    'S2_usable_for_analysis','S2_usable_reason',
     'VV_S1','VH_S1','VV_minus_VH',
     'S1_flag','S1_quality_note','S1_season_flag',
     'S1_incidence_angle','S1_orbit','S1_pixels','S1_acquisitions','S1_resolution',
+    'S1_usable_for_analysis','S1_usable_reason',
     'RADKLIM_mm','RADKLIM_coverage_pct','RADKLIM_valid_days','RADKLIM_null_days','RADKLIM_status',
     'RADOLAN_mm','RADOLAN_coverage_pct','RADOLAN_valid_days','RADOLAN_null_days','RADOLAN_status',
     'BRIGHTSKY_mm','BRIGHTSKY_coverage_pct','BRIGHTSKY_valid_days','BRIGHTSKY_null_days',
     'BRIGHTSKY_last_day_covered','BRIGHTSKY_partial_month',
+    'RADKLIM_rolling_30d_mm','RADKLIM_rolling_30d_valid_days',
+    'RADKLIM_rolling_60d_mm','RADKLIM_rolling_60d_valid_days',
+    'RADKLIM_rolling_90d_mm','RADKLIM_rolling_90d_valid_days',
+    'RADOLAN_rolling_30d_mm','RADOLAN_rolling_30d_valid_days',
+    'RADOLAN_rolling_60d_mm','RADOLAN_rolling_60d_valid_days',
+    'RADOLAN_rolling_90d_mm','RADOLAN_rolling_90d_valid_days',
+    'BRIGHTSKY_rolling_30d_mm','BRIGHTSKY_rolling_30d_valid_days',
+    'BRIGHTSKY_rolling_60d_mm','BRIGHTSKY_rolling_60d_valid_days',
+    'BRIGHTSKY_rolling_90d_mm','BRIGHTSKY_rolling_90d_valid_days',
     'api_release'
 ]
 
@@ -473,7 +541,9 @@ run_metadata = {
         'cloud_mask_band': CLOUD_MASK_BAND,
         's1_orbit_pass': S1_ORBIT_PASS,
         's1_vv_min': S1_VV_MIN,
-        's1_vh_min': S1_VH_MIN
+        's1_vh_min': S1_VH_MIN,
+        'rolling_windows': ROLLING_WINDOWS,
+        'rolling_valid_threshold': ROLLING_VALID_THRESHOLD
     }
 }
 
@@ -498,10 +568,19 @@ for sid, site in sites.items():
         area = ee.Geometry.Polygon(coords[0]) if len(coords) == 1 else ee.Geometry.MultiPolygon(coords)
 
         df_rain = get_site_rain(sid)
+        # split daily by source (for rolling)
+        daily_rk = df_rain[df_rain["source"] == "DWD_RADKLIM_RW_2017.002"][["day", "precipitation_mm"]].sort_values("day").reset_index(drop=True)
+        daily_ro = df_rain[df_rain["source"] == "DWD_RADOLAN_SF"][["day", "precipitation_mm"]].sort_values("day").reset_index(drop=True)
 
         centroid = area.centroid().coordinates().getInfo()
         lon, lat = centroid[0], centroid[1]
         df_bs = get_brightsky_daily(lat, lon)
+
+        # bright sky daily for rolling (day, precipitation_mm)
+        if df_bs is not None and not df_bs.empty:
+            daily_bs = df_bs[["day", "precipitation_mm"]].sort_values("day").reset_index(drop=True)
+        else:
+            daily_bs = pd.DataFrame(columns=["day", "precipitation_mm"])
 
         rows = []
         for year in YEARS:
@@ -514,12 +593,30 @@ for sid, site in sites.items():
                 ro_total, ro_cov, ro_valid, ro_null = rain_stats(df_rain, year, month, "DWD_RADOLAN_SF")
                 bs_total, bs_cov, bs_valid, bs_null, bs_last_day, bs_partial = brightsky_month_stats(df_bs, year, month)
 
+                # rolling for this month (same-month: window ending last day of month)
+                end = last_day_of_month(year, month)
+                roll_rk_30, roll_rk_30_vd = rolling_total_end(daily_rk, end, 30)
+                roll_rk_60, roll_rk_60_vd = rolling_total_end(daily_rk, end, 60)
+                roll_rk_90, roll_rk_90_vd = rolling_total_end(daily_rk, end, 90)
+                roll_ro_30, roll_ro_30_vd = rolling_total_end(daily_ro, end, 30)
+                roll_ro_60, roll_ro_60_vd = rolling_total_end(daily_ro, end, 60)
+                roll_ro_90, roll_ro_90_vd = rolling_total_end(daily_ro, end, 90)
+                roll_bs_30, roll_bs_30_vd = rolling_total_end(daily_bs, end, 30)
+                roll_bs_60, roll_bs_60_vd = rolling_total_end(daily_bs, end, 60)
+                roll_bs_90, roll_bs_90_vd = rolling_total_end(daily_bs, end, 90)
+
+                s2_usable, s2_usable_reason = s2_usable_from_row(s2)
+                s1_usable, s1_usable_reason = s1_usable_from_row(s1)
+
                 rows.append({
                     'site_id': sid, 'site_name': site_name,
                     'year': year, 'month': month,
                     'geometry_area_m2': site.get('geometry_area_m2'),
                     'official_area_m2': site.get('official_area_m2'),
-                    **s2, **s1,
+                    **s2,
+                    'S2_usable_for_analysis': s2_usable, 'S2_usable_reason': s2_usable_reason,
+                    **s1,
+                    'S1_usable_for_analysis': s1_usable, 'S1_usable_reason': s1_usable_reason,
                     'RADKLIM_mm': rk_total, 'RADKLIM_coverage_pct': rk_cov,
                     'RADKLIM_valid_days': rk_valid, 'RADKLIM_null_days': rk_null,
                     'RADKLIM_status': rain_status(rk_valid, rk_null, year, month, "RADKLIM"),
@@ -530,11 +627,24 @@ for sid, site in sites.items():
                     'BRIGHTSKY_valid_days': bs_valid, 'BRIGHTSKY_null_days': bs_null,
                     'BRIGHTSKY_last_day_covered': bs_last_day,
                     'BRIGHTSKY_partial_month': bs_partial,
+                    'RADKLIM_rolling_30d_mm': roll_rk_30, 'RADKLIM_rolling_30d_valid_days': roll_rk_30_vd,
+                    'RADKLIM_rolling_60d_mm': roll_rk_60, 'RADKLIM_rolling_60d_valid_days': roll_rk_60_vd,
+                    'RADKLIM_rolling_90d_mm': roll_rk_90, 'RADKLIM_rolling_90d_valid_days': roll_rk_90_vd,
+                    'RADOLAN_rolling_30d_mm': roll_ro_30, 'RADOLAN_rolling_30d_valid_days': roll_ro_30_vd,
+                    'RADOLAN_rolling_60d_mm': roll_ro_60, 'RADOLAN_rolling_60d_valid_days': roll_ro_60_vd,
+                    'RADOLAN_rolling_90d_mm': roll_ro_90, 'RADOLAN_rolling_90d_valid_days': roll_ro_90_vd,
+                    'BRIGHTSKY_rolling_30d_mm': roll_bs_30, 'BRIGHTSKY_rolling_30d_valid_days': roll_bs_30_vd,
+                    'BRIGHTSKY_rolling_60d_mm': roll_bs_60, 'BRIGHTSKY_rolling_60d_valid_days': roll_bs_60_vd,
+                    'BRIGHTSKY_rolling_90d_mm': roll_bs_90, 'BRIGHTSKY_rolling_90d_valid_days': roll_bs_90_vd,
                     'api_release': API_RELEASE
                 })
 
         df_site = pd.DataFrame(rows)
         df_site = apply_temporal_outlier(df_site)
+        # re-derive usable after outlier (S2_flag may have changed)
+        s2_res = df_site.apply(lambda r: s2_usable_from_row(r), axis=1)
+        df_site["S2_usable_for_analysis"] = [r[0] for r in s2_res]
+        df_site["S2_usable_reason"] = [r[1] for r in s2_res]
         df_site = df_site[COL_ORDER]
 
         csv_path, pdf_path = checkpoint_paths(sid)
@@ -562,10 +672,12 @@ for sid, site in sites.items():
         pdf.set_font('Helvetica', 'B', 10)
         pdf.cell(0, 6, "Latest Observations", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font('Helvetica', '', 8)
+        rk_text_latest = rain_cell_text(r['RADKLIM_mm'], r.get('RADKLIM_status', ''))
+        ro_text_latest = rain_cell_text(r['RADOLAN_mm'], r.get('RADOLAN_status', ''))
         pdf.multi_cell(0, 4,
             f"NDVI: {fmt(r['NDVI_S2'])} | NDMI: {fmt(r['NDMI_S2'])} (S2 flag: {r['S2_flag']})\n"
             f"VV: {fmt(r['VV_S1'], 'dB')} | VH: {fmt(r['VH_S1'], 'dB')} | VV-VH: {fmt(r['VV_minus_VH'], 'dB')} (S1 flag: {r['S1_flag']})\n"
-            f"Rainfall: RADKLIM {fmt(r['RADKLIM_mm'], 'mm')} | RADOLAN {fmt(r['RADOLAN_mm'], 'mm')} | Bright Sky {fmt(r['BRIGHTSKY_mm'], 'mm')}"
+            f"Rainfall: RADKLIM {rk_text_latest} | RADOLAN {ro_text_latest} | Bright Sky {fmt(r['BRIGHTSKY_mm'], 'mm')}"
         )
         pdf.ln(1)
 
@@ -630,7 +742,7 @@ for sid, site in sites.items():
         summary = (
             f"In {REPORTING_MONTH:02d}/{REPORTING_YEAR}, NDVI is {fmt(r['NDVI_S2'])} and NDMI is {fmt(r['NDMI_S2'])} "
             f"(S2 flag: {r['S2_flag']}). Sentinel-1 VV is {fmt(r['VV_S1'], 'dB')} and VH is {fmt(r['VH_S1'], 'dB')} "
-            f"(S1 flag: {r['S1_flag']}). RADKLIM is {fmt(r['RADKLIM_mm'], 'mm')}, RADOLAN is {fmt(r['RADOLAN_mm'], 'mm')}, "
+            f"(S1 flag: {r['S1_flag']}). RADKLIM is {rk_text_latest}, RADOLAN is {ro_text_latest}, "
             f"Bright Sky is {fmt(r['BRIGHTSKY_mm'], 'mm')}."
         )
         pdf.multi_cell(0, 3.5, summary)
