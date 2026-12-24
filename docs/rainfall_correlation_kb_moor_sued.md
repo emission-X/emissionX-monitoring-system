@@ -19,21 +19,28 @@ Satellite sensor: Sentinel-1 (VV, VH), monthly medians.
 
 ## Results after seasonal adjustment
 
-Strongest combinations (RADKLIM, same-month alignment):
+Seasonally adjusted correlations (calendar-month mean subtracted from both the S1 value and the rolling rainfall) with Newey-West HAC p-values. Both alignments side by side.
 
-| Site | Sensor | Window | r (seasonal-adj) | n | HAC p |
+| Site | Sensor | Window | r same-month | r lag 1 | n |
 |---|---|---|---|---|---|
-| Klein Breesen Süd | VH | 90 d | 0.556 | 89 | < 0.001 |
-| Klein Breesen Süd | VV | 90 d | 0.526 | 89 | < 0.001 |
-| Klein Breesen Moor | VH | 90 d | 0.479 | 89 | < 0.001 |
-| Klein Breesen Süd | VV | 60 d | 0.484 | 93 | < 0.001 |
-| Klein Breesen Süd | VH | 60 d | 0.445 | 93 | < 0.001 |
+| Klein Breesen Süd | VH | 90 d | 0.556 | 0.374 | 89 |
+| Klein Breesen Süd | VV | 90 d | 0.526 | 0.283 | 89 |
+| Klein Breesen Moor | VH | 90 d | 0.479 | 0.310 | 89 |
+| Klein Breesen Moor | VV | 90 d | 0.354 | 0.331 | 89 |
+| Klein Breesen Süd | VV | 60 d | 0.484 | 0.278 | 93 |
+| Klein Breesen Süd | VH | 60 d | 0.445 | 0.290 | 93 |
+| Klein Breesen Moor | VH | 60 d | 0.327 | 0.299 | 93 |
+| Klein Breesen Moor | VV | 60 d | 0.334 | 0.227 | 93 |
+| Klein Breesen Süd | VH | 30 d | 0.464 | 0.217 | 94 |
+| Klein Breesen Süd | VV | 30 d | 0.414 | 0.282 | 94 |
+| Klein Breesen Moor | VH | 30 d | 0.287 | 0.231 | 94 |
+| Klein Breesen Moor | VV | 30 d | 0.228 | 0.266 | 94 |
 
-All eight 60- and 90-day lag-1 correlations also have HAC p < 0.05 after seasonal adjustment.
+All eight 60- and 90-day lag-1 correlations have HAC p < 0.05 after seasonal adjustment, as do the same-month ones.
 
-30-day correlations are weaker overall (r in the 0.22 to 0.46 range), and most remain significant after HAC. One borderline case (KB Süd VH 30 d lag 1, HAC p = 0.074) is not significant.
+The strongest associations were generally found with the 60- and 90-day windows. This is consistent across sensors, sites and alignments: at 60 and 90 days both VV and VH reach their highest r values, while 30-day correlations are weaker overall (r in the 0.22 to 0.46 range). The 30-day window still comes out ahead in a few comparisons (e.g. KB Süd VH same-month 30 d, r = 0.464, higher than its 60- and 90-day lag-1 values), which is why the wording is "generally" rather than absolute. Most 30-day correlations remain significant after HAC; one borderline case (KB Süd VH 30 d lag 1, HAC p = 0.074) is not significant.
 
-Same-month alignment is generally stronger than lag 1. The 60- and 90-day windows are stronger than 30-day.
+Same-month alignment is generally stronger than lag 1.
 
 ## Notes on other rainfall sources
 
