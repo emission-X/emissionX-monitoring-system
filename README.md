@@ -22,6 +22,9 @@ An automated monitoring pipeline for **eMission-X gGmbH**. It pulls satellite an
 - `scripts/parse_goldberg.py` — parses DWD Goldberg files into `goldberg_daily.csv`
 - `scripts/add_rolling_rainfall.py` — adds rolling 30/60/90-day rainfall columns to all site CSVs
 - `scripts/rainfall_correlation.py` — rainfall–satellite correlation analysis for Klein Breesen Moor + Sued
+- `scripts/qgis_test_set.py` — exports NDMI/VV GeoTIFFs and site boundaries for QGIS
+- `qgis_test_set/` — NDMI/VV GeoTIFFs for KB Moor and Sued, July 2025 and September 2026, site boundaries, README
+- `docs/rainfall_correlation_kb_moor_sued.md` — rainfall–S1 correlation write-up
 - `results/` — `results/<site_id>_monitoring_full.csv`, `results/<site_id>_report_YYYY-MM.pdf`, `results/run_metadata.json`, `results/correlation_results.csv`
 - `requirements.txt`, `Dockerfile`
 
@@ -55,8 +58,8 @@ Each row is one site × one month. Key groups:
 - `S2_resolution` — 10m NDVI / 20m NDMI
 - `S2_cloud_mask` — SCL
 - `S2_thresholds` — 80% High / 60% Usable / <60% Insufficient
-- **`S2_usable_for_analysis` — True/False, sensor-specific**
-- **`S2_usable_reason` — short reason when False: No data - 0 acquisitions, No valid pixels, Insufficient coverage, Potential artifact - outlier check**
+- `S2_usable_for_analysis` — True/False, sensor-specific
+- `S2_usable_reason` — short reason when False: No data - 0 acquisitions, No valid pixels, Insufficient coverage, Potential artifact - outlier check
 
 **Sentinel-1 (radar)**
 - `VV_S1`, `VH_S1`, `VV_minus_VH` (dB)
@@ -64,8 +67,8 @@ Each row is one site × one month. Key groups:
 - `S1_quality_note` — roughness/flooding not assessed (requires DEM/hydrology)
 - `S1_season_flag` — Check snow/frozen (Nov–Feb)
 - `S1_incidence_angle`, `S1_orbit`, `S1_pixels`, `S1_acquisitions`, `S1_resolution`
-- **`S1_usable_for_analysis` — True/False, independent of S2**
-- **`S1_usable_reason` — short reason when False: No data - 0 acquisitions, Suspicious low backscatter**
+- `S1_usable_for_analysis` — True/False, independent of S2
+- `S1_usable_reason` — short reason when False: No data - 0 acquisitions, Suspicious low backscatter
 
 **Rainfall — three separate sources, never merged**
 - `RADKLIM_mm`, `RADKLIM_coverage_pct`, `RADKLIM_valid_days`, `RADKLIM_null_days`, `RADKLIM_status`
@@ -83,6 +86,7 @@ Rules for rolling rainfall:
 - Computed from daily records (not the API `rolling.json`, which only returns a value when every day is valid)
 - RADOLAN rolling is NaN before 2025 (archive starts 2025) — RADKLIM is the historical reference
 - Goldberg is not in the rolling columns; it's used only in the correlation analysis
+- Rolling values also appear in the PDF as a single compact line under the Latest Observations rainfall line (same-month alignment only, 30/60/90 d)
 
 **Metadata**
 - `api_release` — Weather API release id used for that row
@@ -97,6 +101,7 @@ Rules for rolling rainfall:
 - **S1 incidence angle > 45°** → `High incidence angle` (still usable, noted in `S1_quality_note`).
 - **Missing values** are NaN, never 0. Optical missing is never replaced from S1.
 - **RADKLIM / RADOLAN / Bright Sky** are kept separate. Different methods and sources — they will not agree exactly.
+- **Low pixel count threshold:** sites with fewer than 20 total pixels (S2_total_px < 20) get a warning line in the PDF. Currently Dissen (7 px), Karnin (17 px) and Kückenshagen (19 px) fall below this. Alt Ruppin (30 px) is above.
 
 **Usable for analysis — sensor-specific.**
 - `S2_usable_for_analysis` = True when NDVI/NDMI present and `S2_flag` is High or Usable. False otherwise with a reason in `S2_usable_reason`.
@@ -117,6 +122,8 @@ Rules for rolling rainfall:
 
 Each PDF is one page for the reporting month (last fully completed month, UTC):
 - **Latest Observations** — NDVI, NDMI, S2 flag; VV, VH, VV-VH, S1 flag; RADKLIM, RADOLAN, Bright Sky
+- **Valid pixel count** — shown after the S2 flag, e.g. `(30/30 px)`. If the site has fewer than 20 pixels in total, an italic line is added: `Low pixel count: site has only N px. Interpret with care.`
+- **Rolling rainfall line** — one compact line under the rainfall line, e.g. `Rolling 30/60/90 d (mm): RADOLAN: 29.5 / 63.7 / 95.6 | BrightSky: 28.7 / 71.2 / 109.9`. Windows with NaN are shown as `-`; sources with all-NaN rolling are skipped.
 - **Three-Year Comparison** — reporting month for reporting year and the two previous years; RADKLIM/RADOLAN cells carry status where relevant (`not yet released`, `26.2 mm (6d gap)`)
 - **Gap notes** below the table when NDVI/NDMI is missing (S2 flag reason, e.g. `Insufficient coverage - 62/140 valid px`, `Potential artifact - outlier check`)
 - **NDVI/NDMI 10-year trend chart** for the reporting month
@@ -145,14 +152,16 @@ Each PDF is one page for the reporting month (last fully completed month, UTC):
 - Pearson r, n valid pairs per combination
 - 192 rows: 2 sites × 4 sensors × 3 windows × 2 alignments × 4 sources
 
+The write-up is in `docs/rainfall_correlation_kb_moor_sued.md`.
+
 ## Caveats
 
-- **Small sites** (roughly <20 pixels, e.g. Karnin 17, Kückenshagen 19, Dissen 7) have more noise; a single pixel shifts the median. Interpret small differences cautiously.
+- **Small sites** (roughly <20 pixels, e.g. Karnin 17, Kückenshagen 19, Dissen 7) have more noise; a single pixel shifts the median. Interpret small differences cautiously. These sites now get a low-pixel warning line in the PDF.
 - **S1 in winter** — `S1_flag = OK` means the value passed technical quality checks, not that backscatter is ecologically interpretable in frozen or snow-covered conditions. Cross-check with `S1_season_flag` (Nov–Feb).
 - **Thresholds** (outlier 0.25, S2 80/60, S1 -25/-30 dB) are provisional and chosen by eye. They may need per-site or per-season tuning if reference data becomes available.
 - **Temporal outlier check** is a sanity check, not a rigorous anomaly detector. It can flag genuinely unusual weather months as `Potential artifact` along with corrupted values.
 - **RADKLIM vs RADOLAN** — RADKLIM is the historical reference, RADOLAN is provisional for recent months while waiting for the next RADKLIM release (usually in spring). Once the new RADKLIM release is available, RADKLIM is the reference for the months it covers.
-- **Goldberg and Bright Sky** are near-duplicate rainfall series for the Klein Breesen sites (Goldberg is the nearest DWD station, Bright Sky aggregates DWD station data). They are not independent sources in the correlation analysis.
+- **Goldberg and Bright Sky** are near-duplicate rainfall series for the Klein Breesen sites (Bright Sky's source_id 207584 maps to Goldberg, DWD 01694; monthly correlation r = 0.990). They are not independent sources in the correlation analysis.
 
 ## Attribution
 
@@ -161,4 +170,4 @@ DWD CC BY 4.0, processed by eMission-X gGmbH; Bright Sky (DWD).
 ## Author
 
 **Aamna Naveed**  
-Scientific Monitoring & GIS Developer, eMission-X
+Biodiversity data researcher, eMission-X
