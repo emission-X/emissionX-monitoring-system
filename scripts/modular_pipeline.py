@@ -2,6 +2,7 @@
 # Processes all sites in the master GeoJSON.
 # Outputs: results/<site_id>_monitoring_full.csv, results/<site_id>_report_YYYY-MM.pdf
 # Produces: S2/S1 usable columns + 30/60/90d rolling rainfall columns directly in the CSV.
+# PDF: valid px count, low pixel flag, rolling lines.
 
 import ee
 import requests
@@ -40,6 +41,7 @@ S1_VH_MIN = -30.0
 BRIGHTSKY_UA = "eMissionX-Monitoring (contact: aamna@emission-x.eco)"
 ROLLING_WINDOWS = [30, 60, 90]
 ROLLING_VALID_THRESHOLD = 0.90
+LOW_PIXEL_THRESHOLD = 20
 
 now_utc = datetime.now(timezone.utc)
 if now_utc.month == 1:
@@ -355,7 +357,6 @@ def get_s1(area, year, month):
     }
 
 def s2_usable_from_row(row):
-    """Derive S2_usable_for_analysis + reason from an S2 result dict."""
     ndvi = row.get("NDVI_S2")
     ndmi = row.get("NDMI_S2")
     flag = str(row.get("S2_flag", ""))
@@ -406,10 +407,6 @@ def rain_status(valid_days, null_days, year, month, source_kind):
     return "No valid days"
 
 def rolling_total_end(daily_day_mm, end_date, window):
-    """
-    daily_day_mm: DataFrame with columns 'day' (date) and 'precipitation_mm'
-    Returns (total_mm, valid_days) or (NaN, valid_days) if < threshold.
-    """
     if daily_day_mm is None or daily_day_mm.empty:
         return np.nan, 0
     start = end_date - timedelta(days=window - 1)
@@ -464,8 +461,7 @@ def short_s2_reason(s2_flag, s2_reason, valid_px, total_px):
         return "Insufficient coverage"
     return s2_flag or "not available"
 
-def rain_cell_text(mm, status):
-    """RADKLIM/RADOLAN cell text, carries status when not Full."""
+def rain_cell_text(mm, status, add_unit=False):
     if status is not None and not pd.isna(status):
         s = str(status)
         if s == "Not released":
@@ -482,7 +478,18 @@ def rain_cell_text(mm, status):
                 return f"{mm} mm"
     if pd.isna(mm):
         return "not available"
-    return fmt(mm)
+    return f"{fmt(mm)} mm" if add_unit else fmt(mm)
+
+def short_rolling(mm30, mm60, mm90):
+    vals = []
+    for mm in (mm30, mm60, mm90):
+        if mm is None or pd.isna(mm):
+            vals.append("-")
+        else:
+            vals.append(f"{mm:.1f}")
+    if all(v == "-" for v in vals):
+        return None
+    return " / ".join(vals)
 
 COL_ORDER = [
     'site_id','site_name','year','month',
@@ -543,7 +550,8 @@ run_metadata = {
         's1_vv_min': S1_VV_MIN,
         's1_vh_min': S1_VH_MIN,
         'rolling_windows': ROLLING_WINDOWS,
-        'rolling_valid_threshold': ROLLING_VALID_THRESHOLD
+        'rolling_valid_threshold': ROLLING_VALID_THRESHOLD,
+        'low_pixel_threshold': LOW_PIXEL_THRESHOLD
     }
 }
 
@@ -568,7 +576,6 @@ for sid, site in sites.items():
         area = ee.Geometry.Polygon(coords[0]) if len(coords) == 1 else ee.Geometry.MultiPolygon(coords)
 
         df_rain = get_site_rain(sid)
-        # split daily by source (for rolling)
         daily_rk = df_rain[df_rain["source"] == "DWD_RADKLIM_RW_2017.002"][["day", "precipitation_mm"]].sort_values("day").reset_index(drop=True)
         daily_ro = df_rain[df_rain["source"] == "DWD_RADOLAN_SF"][["day", "precipitation_mm"]].sort_values("day").reset_index(drop=True)
 
@@ -576,7 +583,6 @@ for sid, site in sites.items():
         lon, lat = centroid[0], centroid[1]
         df_bs = get_brightsky_daily(lat, lon)
 
-        # bright sky daily for rolling (day, precipitation_mm)
         if df_bs is not None and not df_bs.empty:
             daily_bs = df_bs[["day", "precipitation_mm"]].sort_values("day").reset_index(drop=True)
         else:
@@ -593,7 +599,6 @@ for sid, site in sites.items():
                 ro_total, ro_cov, ro_valid, ro_null = rain_stats(df_rain, year, month, "DWD_RADOLAN_SF")
                 bs_total, bs_cov, bs_valid, bs_null, bs_last_day, bs_partial = brightsky_month_stats(df_bs, year, month)
 
-                # rolling for this month (same-month: window ending last day of month)
                 end = last_day_of_month(year, month)
                 roll_rk_30, roll_rk_30_vd = rolling_total_end(daily_rk, end, 30)
                 roll_rk_60, roll_rk_60_vd = rolling_total_end(daily_rk, end, 60)
@@ -641,7 +646,6 @@ for sid, site in sites.items():
 
         df_site = pd.DataFrame(rows)
         df_site = apply_temporal_outlier(df_site)
-        # re-derive usable after outlier (S2_flag may have changed)
         s2_res = df_site.apply(lambda r: s2_usable_from_row(r), axis=1)
         df_site["S2_usable_for_analysis"] = [r[0] for r in s2_res]
         df_site["S2_usable_reason"] = [r[1] for r in s2_res]
@@ -659,6 +663,24 @@ for sid, site in sites.items():
             continue
         r = rep.iloc[0]
 
+        rk_text_latest = rain_cell_text(r['RADKLIM_mm'], r.get('RADKLIM_status', ''), add_unit=True)
+        ro_text_latest = rain_cell_text(r['RADOLAN_mm'], r.get('RADOLAN_status', ''), add_unit=True)
+
+        s2_valid_px = r.get('S2_valid_px')
+        s2_total_px = r.get('S2_total_px')
+        if s2_valid_px is not None and not pd.isna(s2_valid_px) and s2_total_px is not None and not pd.isna(s2_total_px):
+            px_text = f" ({int(s2_valid_px)}/{int(s2_total_px)} px)"
+            low_px = int(s2_total_px) < LOW_PIXEL_THRESHOLD
+        else:
+            px_text = ""
+            low_px = False
+
+        rolling_lines = []
+        for label, disp in (("RADKLIM", "RADKLIM"), ("RADOLAN", "RADOLAN"), ("BRIGHTSKY", "BrightSky")):
+            s = short_rolling(r.get(f"{label}_rolling_30d_mm"), r.get(f"{label}_rolling_60d_mm"), r.get(f"{label}_rolling_90d_mm"))
+            if s:
+                rolling_lines.append(f"{disp}: {s}")
+
         pdf = PDF()
         pdf.add_page()
         pdf.set_font('Helvetica', 'B', 13)
@@ -672,13 +694,21 @@ for sid, site in sites.items():
         pdf.set_font('Helvetica', 'B', 10)
         pdf.cell(0, 6, "Latest Observations", new_x="LMARGIN", new_y="NEXT")
         pdf.set_font('Helvetica', '', 8)
-        rk_text_latest = rain_cell_text(r['RADKLIM_mm'], r.get('RADKLIM_status', ''))
-        ro_text_latest = rain_cell_text(r['RADOLAN_mm'], r.get('RADOLAN_status', ''))
-        pdf.multi_cell(0, 4,
-            f"NDVI: {fmt(r['NDVI_S2'])} | NDMI: {fmt(r['NDMI_S2'])} (S2 flag: {r['S2_flag']})\n"
+        latest_text = (
+            f"NDVI: {fmt(r['NDVI_S2'])} | NDMI: {fmt(r['NDMI_S2'])} (S2 flag: {r['S2_flag']}){px_text}\n"
             f"VV: {fmt(r['VV_S1'], 'dB')} | VH: {fmt(r['VH_S1'], 'dB')} | VV-VH: {fmt(r['VV_minus_VH'], 'dB')} (S1 flag: {r['S1_flag']})\n"
             f"Rainfall: RADKLIM {rk_text_latest} | RADOLAN {ro_text_latest} | Bright Sky {fmt(r['BRIGHTSKY_mm'], 'mm')}"
         )
+        pdf.multi_cell(0, 4, latest_text, new_x="LMARGIN", new_y="NEXT")
+
+        if rolling_lines:
+            pdf.set_font('Helvetica', '', 7)
+            pdf.multi_cell(0, 3.5, "Rolling 30/60/90 d (mm): " + " | ".join(rolling_lines), new_x="LMARGIN", new_y="NEXT")
+
+        if low_px:
+            pdf.set_font('Helvetica', 'I', 7)
+            pdf.multi_cell(0, 3, f"Low pixel count: site has only {int(s2_total_px)} px. Interpret with care.", new_x="LMARGIN", new_y="NEXT")
+
         pdf.ln(1)
 
         pdf.set_font('Helvetica', 'B', 10)
