@@ -1,7 +1,7 @@
 # eMission-X Monitoring - PDF regeneration from existing CSVs
 # Reads results/<site_id>_monitoring_full.csv, writes results/<site_id>_report_YYYY-MM.pdf
 # No GEE, no network.
-# Wording: Latest Observations + summary use rain_cell_text with add_unit=True for RADKLIM/RADOLAN.
+# Changes: valid pixel count in Latest Observations + low-pixel flag; short rolling lines.
 
 import os
 import json
@@ -17,6 +17,8 @@ with open('config.json', 'r', encoding='utf-8') as f:
     config = json.load(f)
 
 OUTPUT_DIR = config.get("output_dir", "results")
+
+LOW_PIXEL_THRESHOLD = 20
 
 now_utc = datetime.now(timezone.utc)
 if now_utc.month == 1:
@@ -53,7 +55,6 @@ def short_s2_reason(s2_flag, s2_reason, valid_px, total_px):
     return s2_flag or "not available"
 
 def rain_cell_text(mm, status, add_unit=False):
-    """RADKLIM/RADOLAN cell text, carries status when not Full."""
     if status is not None and not pd.isna(status):
         s = str(status)
         if s == "Not released":
@@ -72,6 +73,18 @@ def rain_cell_text(mm, status, add_unit=False):
         return "not available"
     return f"{fmt(mm)} mm" if add_unit else fmt(mm)
 
+def short_rolling(mm30, mm60, mm90):
+    """Short numeric rolling line, e.g. '43.2 / 71.0 / 92.5'. Skips if all NaN."""
+    vals = []
+    for mm in (mm30, mm60, mm90):
+        if mm is None or pd.isna(mm):
+            vals.append("-")
+        else:
+            vals.append(f"{mm:.1f}")
+    if all(v == "-" for v in vals):
+        return None
+    return " / ".join(vals)
+
 def build_pdf_for_site(df_site, site_name, sid, api_release):
     rep = df_site[(df_site['year'] == REPORTING_YEAR) & (df_site['month'] == REPORTING_MONTH)]
     if rep.empty:
@@ -81,6 +94,21 @@ def build_pdf_for_site(df_site, site_name, sid, api_release):
 
     rk_text_latest = rain_cell_text(r['RADKLIM_mm'], r.get('RADKLIM_status', ''), add_unit=True)
     ro_text_latest = rain_cell_text(r['RADOLAN_mm'], r.get('RADOLAN_status', ''), add_unit=True)
+
+    s2_valid_px = r.get('S2_valid_px')
+    s2_total_px = r.get('S2_total_px')
+    if s2_valid_px is not None and not pd.isna(s2_valid_px) and s2_total_px is not None and not pd.isna(s2_total_px):
+        px_text = f" ({int(s2_valid_px)}/{int(s2_total_px)} px)"
+        low_px = int(s2_total_px) < LOW_PIXEL_THRESHOLD
+    else:
+        px_text = ""
+        low_px = False
+
+    rolling_lines = []
+    for label, disp in (("RADKLIM", "RADKLIM"), ("RADOLAN", "RADOLAN"), ("BRIGHTSKY", "BrightSky")):
+        s = short_rolling(r.get(f"{label}_rolling_30d_mm"), r.get(f"{label}_rolling_60d_mm"), r.get(f"{label}_rolling_90d_mm"))
+        if s:
+            rolling_lines.append(f"{disp}: {s}")
 
     pdf = PDF()
     pdf.add_page()
@@ -95,11 +123,21 @@ def build_pdf_for_site(df_site, site_name, sid, api_release):
     pdf.set_font('Helvetica', 'B', 10)
     pdf.cell(0, 6, "Latest Observations", new_x="LMARGIN", new_y="NEXT")
     pdf.set_font('Helvetica', '', 8)
-    pdf.multi_cell(0, 4,
-        f"NDVI: {fmt(r['NDVI_S2'])} | NDMI: {fmt(r['NDMI_S2'])} (S2 flag: {r['S2_flag']})\n"
+    latest_text = (
+        f"NDVI: {fmt(r['NDVI_S2'])} | NDMI: {fmt(r['NDMI_S2'])} (S2 flag: {r['S2_flag']}){px_text}\n"
         f"VV: {fmt(r['VV_S1'], 'dB')} | VH: {fmt(r['VH_S1'], 'dB')} | VV-VH: {fmt(r['VV_minus_VH'], 'dB')} (S1 flag: {r['S1_flag']})\n"
         f"Rainfall: RADKLIM {rk_text_latest} | RADOLAN {ro_text_latest} | Bright Sky {fmt(r['BRIGHTSKY_mm'], 'mm')}"
     )
+    pdf.multi_cell(0, 4, latest_text, new_x="LMARGIN", new_y="NEXT")
+
+    if rolling_lines:
+        pdf.set_font('Helvetica', '', 7)
+        pdf.multi_cell(0, 3.5, "Rolling 30/60/90 d (mm): " + " | ".join(rolling_lines), new_x="LMARGIN", new_y="NEXT")
+
+    if low_px:
+        pdf.set_font('Helvetica', 'I', 7)
+        pdf.multi_cell(0, 3, f"Low pixel count: site has only {int(s2_total_px)} px. Interpret with care.", new_x="LMARGIN", new_y="NEXT")
+
     pdf.ln(1)
 
     pdf.set_font('Helvetica', 'B', 10)
